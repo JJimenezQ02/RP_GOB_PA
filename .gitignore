@@ -3,3 +3,4 @@ registros_extraidos/
 requisitos/
 ScraperEnv/
 __pycache__/
+.env

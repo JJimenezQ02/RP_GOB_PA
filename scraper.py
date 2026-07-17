@@ -11,7 +11,6 @@ Uso:
 """
 
 import argparse
-import base64
 import json
 import logging
 import os
@@ -34,7 +33,7 @@ URL_PORTAL = "https://www.rp.gob.pa/"
 
 # Lista de folios (ID) a buscar. Editar aqui los valores a iterar.
 # Puede sobrescribirse puntualmente con --folios o --archivo-folios.
-FOLIOS_A_BUSCAR = ["33", "44", "50"]
+FOLIOS_A_BUSCAR = ["11", "67"]
 SELECTOR_FILAS = "table.dxbs-table tbody tr:not(.dxbs-filter-row)"
 SELECTOR_CONTENIDO_PESTANA = "div.ventana-con-tab-control > div.tabestado"
 
@@ -56,30 +55,53 @@ ENCABEZADOS_ESPERADOS = {
     "edificio": "EDIFICIO",
 }
 
-PESTANAS_MODAL = [
-    ("Datos Generales", "datosGenerales.html"),
-    ("Folios Madre", "FoliosMadre.html"),
-    ("Folios Resultantes", "FoliosResultantes.html"),
-    ("Registro Previo Activo (Emulador)", "RegistroPrevioActivo.html"),
-    ("Registro Previo Inactivo (Emulador)", "RegistroPrevioInactivo.html"),
-    ("Prelación", "Prerelacion.html"),
+# Solo se explora la pestaña "Datos Generales"; las demás ya no se extraen.
+PESTANA_DATOS_GENERALES = "Datos Generales"
+
+# Mapeo etiqueta del <dt> (normalizada) -> campo del JSON/CSV de salida.
+# La normalización elimina acentos, dos puntos y espacios sobrantes.
+MAPEO_DATOS_GENERALES = {
+    "fecha de inscripcion": "FECHA_INSCRIPCION",
+    "propietario": "PROPIETARIOS",
+    "domicilio": "DOMICILIO",
+    "uso del suelo": "USO_DE_SUELO",
+    "otro tipo": "OTRO_TIPO",
+    "descripcion": "DESCRIPCION",
+    "por edificio": "POR_EDIFICIO",
+    "% de proindiviso": "PORC_PROINDIVISO",
+    "cedula catastral": "CEDULA_CATASTRAL",
+    "valor": "VALOR",
+    "valor del terreno": "VALOR_TERRENO",
+    "valor de mejoras": "VALOR_MEJORAS",
+    "valor del traspaso": "VALOR_TRASPASO",
+    "numero de plano": "NUMERO_PLANO",
+    "fecha de construccion": "FECHA_CONSTRUCCION",
+    "fecha de ocupacion": "FECHA_OCUPACION",
+    "lote": "LOTE",
+    "superficie inicial": "SUPERFICIE_INICIAL",
+    "superficie / resto libre": "SUPERFICIE_RESTO_LIBRE",
+    "colindancias": "COLINDANCIAS",
+}
+
+# Campos provenientes de Datos Generales, en el orden deseado del CSV.
+CAMPOS_DATOS_GENERALES = [
+    "FECHA_INSCRIPCION", "DOMICILIO", "USO_DE_SUELO", "OTRO_TIPO",
+    "DESCRIPCION", "POR_EDIFICIO", "PORC_PROINDIVISO", "CEDULA_CATASTRAL",
+    "VALOR", "VALOR_TERRENO", "VALOR_MEJORAS", "VALOR_TRASPASO",
+    "NUMERO_PLANO", "FECHA_CONSTRUCCION", "FECHA_OCUPACION", "LOTE",
+    "SUPERFICIE_INICIAL", "SUPERFICIE_RESTO_LIBRE", "COLINDANCIAS",
 ]
 
-# Parchea URL.createObjectURL para retener los blobs que el servidor envia
-# por SignalR (seccion 9 del plan) y poder guardarlos como PDF.
-SCRIPT_CAPTURA_BLOBS = """
-(() => {
-  const original = URL.createObjectURL.bind(URL);
-  window.__blobsCapturados = [];
-  URL.createObjectURL = (objeto) => {
-    const url = original(objeto);
-    if (objeto instanceof Blob) {
-      window.__blobsCapturados.push({ url, blob: objeto, tipo: objeto.type });
-    }
-    return url;
-  };
-})();
-"""
+# Orden final de columnas del CSV consolidado.
+COLUMNAS_CSV = [
+    "FOLIO", "MODULO", "CODIGO_UBICACION", "MUNICIPIO", "PROPIETARIOS",
+    "ESTADO_FOLIO_REAL", "EDIFICIO", "FECHA_INSCRIPCION", "DOMICILIO",
+    "USO_DE_SUELO", "OTRO_TIPO", "DESCRIPCION", "POR_EDIFICIO",
+    "PORC_PROINDIVISO", "CEDULA_CATASTRAL", "VALOR", "VALOR_TERRENO",
+    "VALOR_MEJORAS", "VALOR_TRASPASO", "NUMERO_PLANO", "FECHA_CONSTRUCCION",
+    "FECHA_OCUPACION", "LOTE", "SUPERFICIE_INICIAL", "SUPERFICIE_RESTO_LIBRE",
+    "COLINDANCIAS", "_folio_buscado", "_pagina", "_carpeta", "_estado",
+]
 
 
 class CircuitoPerdidoError(RuntimeError):
@@ -151,40 +173,6 @@ def esperar_cambio(locator, texto_antes: str, timeout_ms: int = 3000) -> None:
         expect(locator).not_to_have_text(texto_antes, timeout=timeout_ms)
     except AssertionError:
         pass
-
-
-# ---------------------------------------------------------------------------
-# Captura de blobs (PDFs enviados por SignalR)
-# ---------------------------------------------------------------------------
-
-def contar_blobs(page) -> int:
-    return page.evaluate("() => (window.__blobsCapturados || []).length")
-
-
-def guardar_blobs_nuevos(page, desde: int, destino: Path) -> list:
-    blobs = page.evaluate(
-        """async (desde) => {
-            const capturados = (window.__blobsCapturados || []).slice(desde);
-            const resultado = [];
-            for (const entrada of capturados) {
-                const b64 = await new Promise((resolve) => {
-                    const lector = new FileReader();
-                    lector.onload = () => resolve(lector.result.split(',')[1]);
-                    lector.readAsDataURL(entrada.blob);
-                });
-                resultado.push({ tipo: entrada.tipo, datos: b64 });
-            }
-            return resultado;
-        }""",
-        desde,
-    )
-    guardados = []
-    for n, blob in enumerate(blobs, start=1):
-        extension = ".pdf" if "pdf" in (blob["tipo"] or "") else ".bin"
-        ruta = destino / f"documento_{desde + n}{extension}"
-        ruta.write_bytes(base64.b64decode(blob["datos"]))
-        guardados.append(ruta.name)
-    return guardados
 
 
 def cerrar_pestanas_extra(context, principal) -> None:
@@ -267,10 +255,58 @@ def extraer_registro(celdas, indices: dict) -> dict:
     }
 
 
-def extraer_modal(page, dir_registro: Path) -> None:
+def normalizar_etiqueta(texto: str) -> str:
+    """Normaliza una etiqueta <dt> para buscarla en MAPEO_DATOS_GENERALES."""
+    return normalizar(texto).rstrip(":").strip()
+
+
+def limpiar_propietarios(valor: str) -> str:
+    """Quita los sufijos '(Propiedad)/(Usufructo)/...' de cada propietario.
+
+    'GOBIERNO NACIONAL (Propiedad),JOSE PRADO BONOLI (Propiedad)' ->
+    'GOBIERNO NACIONAL, JOSE PRADO BONOLI'
+    """
+    nombres = []
+    for parte in valor.split(","):
+        nombre = re.sub(r"\s*\([^)]*\)", "", parte).strip()
+        if nombre:
+            nombres.append(nombre)
+    return ", ".join(nombres)
+
+
+def parsear_datos_generales(contenido) -> dict:
+    """Lee los pares <dt>/<dd> de la pestaña Datos Generales.
+
+    Devuelve un dict con los campos de CAMPOS_DATOS_GENERALES (+ PROPIETARIOS).
+    Los valores vacíos quedan como None.
+    """
+    datos = {}
+    etiquetas = contenido.locator("dl dt")
+    valores = contenido.locator("dl dd")
+    total = min(etiquetas.count(), valores.count())
+
+    for i in range(total):
+        clave = normalizar_etiqueta(etiquetas.nth(i).inner_text())
+        campo = MAPEO_DATOS_GENERALES.get(clave)
+        if not campo:
+            continue
+        valor = re.sub(r"\s+", " ", valores.nth(i).inner_text()).strip()
+        if campo == "PROPIETARIOS":
+            valor = limpiar_propietarios(valor)
+        datos[campo] = valor or None
+
+    return datos
+
+
+def extraer_modal(page) -> dict:
+    """Abre la pestaña Datos Generales, la parsea y devuelve sus campos.
+
+    Ya no se guardan archivos HTML en disco; solo se extrae la información.
+    Devuelve un dict de campos (posiblemente vacío si el modal no cargó).
+    """
     # 1. Espera a que el contenedor del modal aparezca
     page.wait_for_selector("div.blazored-modal", state="visible", timeout=30000)
-    
+
     # 2. ESPERA CRÍTICA: Esperar a que el servidor Blazor envíe los botones por WebSocket
     try:
         page.wait_for_selector("div.blazored-modal-content div.btn-group button", state="visible", timeout=30000)
@@ -279,32 +315,27 @@ def extraer_modal(page, dir_registro: Path) -> None:
         logging.warning("  - El contenido del modal no cargó a tiempo.")
         page.locator("button.blazored-modal-close").click()
         page.locator("div.blazored-modal").wait_for(state="hidden", timeout=25000)
-        return
+        return {}
 
     contenido = page.locator(SELECTOR_CONTENIDO_PESTANA)
 
-    for nombre_pestana, nombre_archivo in PESTANAS_MODAL:
-        boton = page.locator("div.blazored-modal-content div.btn-group button").filter(
-            has_text=nombre_pestana
-        )
-        
-        # Como ya esperamos arriba, si count() es 0 ahora sí es porque la pestaña de verdad no existe
-        if boton.count() == 0 or not boton.first.is_visible():
-            logging.info("  - Pestaña '%s' no encontrada.", nombre_pestana)
-            continue
-
+    boton = page.locator("div.blazored-modal-content div.btn-group button").filter(
+        has_text=PESTANA_DATOS_GENERALES
+    )
+    if boton.count() == 0 or not boton.first.is_visible():
+        logging.warning("  - Pestaña '%s' no encontrada.", PESTANA_DATOS_GENERALES)
+        datos = {}
+    else:
         texto_antes = contenido.inner_text() if contenido.count() else ""
         boton.first.click()
         esperar_cambio(contenido, texto_antes)
-
-        # Escribir el archivo
-        ruta = dir_registro / nombre_archivo
-        ruta.write_text(contenido.inner_html(), encoding="utf-8")
-        logging.info("  - Pestaña guardada: %s", nombre_archivo) # LOG AGREGADO PARA VISIBILIDAD
+        datos = parsear_datos_generales(contenido)
+        logging.info("  - Datos Generales extraídos (%s campos).", len(datos))
 
     # Cerrar el modal y esperar a que desaparezca por completo
     page.locator("button.blazored-modal-close").click()
     page.locator("div.blazored-modal").wait_for(state="hidden", timeout=25000)
+    return datos
 
 
 def cerrar_modal_huerfano(page) -> None:
@@ -358,51 +389,57 @@ def procesar_fila(page, context, fila, indices, indice_ver, folio, pagina_actual
     registro["_carpeta"] = carpeta
     dir_registro = dir_salida / carpeta
     marcador = dir_registro / "completado.flag"
+    # Caché interna: solo sirve para reconstruir el CSV al relanzar sin
+    # volver a scrapear. No es un entregable.
+    ruta_cache = dir_registro / "registro.json"
 
     if marcador.exists():
         logging.info("  %s ya extraído previamente; se omite.", carpeta)
+        if ruta_cache.exists():
+            try:
+                registro = json.loads(ruta_cache.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                logging.warning("  No se pudo leer la caché de %s.", carpeta)
         registro["_estado"] = "omitido"
         resultados.append(registro)
         return
 
     dir_registro.mkdir(parents=True, exist_ok=True)
-    ruta_json = dir_registro / "datos_principales.json"
-    ruta_json.write_text(
-        json.dumps(registro, ensure_ascii=False, indent=4), encoding="utf-8"
-    )
     logging.info("  Explorando detalles: %s", carpeta)
 
     # --- INICIO DEL SISTEMA DE REINTENTOS ---
     max_intentos = 3
-    
+
     for intento in range(1, max_intentos + 1):
         try:
             verificar_circuito(page)
-            blobs_antes = contar_blobs(page)
 
             # Detectar el botón "VER"
             if indice_ver is not None and indice_ver < celdas.count():
                 celda_ver = celdas.nth(indice_ver)
             else:
                 celda_ver = celdas.last
-                
+
             icono = celda_ver.locator("a, button, span, i").first
             (icono if icono.count() > 0 else celda_ver).click()
 
-            # Extraer modal
-            extraer_modal(page, dir_registro)
-            
-            # Si llegó hasta aquí, todo fue exitoso
+            # Extraer y parsear la pestaña Datos Generales
+            datos = extraer_modal(page)
+            # Los campos del html tienen prioridad (p. ej. PROPIETARIOS limpio)
+            for campo in CAMPOS_DATOS_GENERALES:
+                registro.setdefault(campo, None)
+            registro.update(datos)
+
             cerrar_pestanas_extra(context, page)
-            documentos = guardar_blobs_nuevos(page, blobs_antes, dir_registro)
-            if documentos:
-                logging.info("  Documentos guardados: %s", ", ".join(documentos))
 
             # Marcamos éxito y salimos del bucle de reintentos
-            marcador.write_text(datetime.now().isoformat(), encoding="utf-8")
             registro["_estado"] = "ok"
+            ruta_cache.write_text(
+                json.dumps(registro, ensure_ascii=False, indent=4), encoding="utf-8"
+            )
+            marcador.write_text(datetime.now().isoformat(), encoding="utf-8")
             resultados.append(registro)
-            break 
+            break
 
         except PlaywrightTimeoutError as error:
             logging.warning("  -> Intento %s/%s falló por Timeout al abrir/leer detalles.", intento, max_intentos)
@@ -510,11 +547,30 @@ def obtener_folios(args) -> list:
     return [str(f).strip() for f in FOLIOS_A_BUSCAR if str(f).strip()]
 
 
+def _clave_folio(valor) -> tuple:
+    """Ordena por número de folio; los no numéricos van al final."""
+    texto = str(valor or "")
+    return (0, int(texto)) if texto.isdigit() else (1, texto)
+
+
 def guardar_resumen(resultados: list, fallos: list, dir_salida: Path) -> None:
     if resultados:
-        ruta = dir_salida / "resumen.csv"
-        pd.DataFrame(resultados).to_csv(ruta, index=False, encoding="utf-8-sig")
-        logging.info("Resumen de %s registros guardado en %s", len(resultados), ruta)
+        df = pd.DataFrame(resultados)
+
+        # Garantiza todas las columnas esperadas y su orden; conserva las
+        # extra (p. ej. _motivo_error) al final.
+        for columna in COLUMNAS_CSV:
+            if columna not in df.columns:
+                df[columna] = None
+        extra = [c for c in df.columns if c not in COLUMNAS_CSV]
+        df = df[COLUMNAS_CSV + extra]
+
+        # Ordena por número de folio.
+        df = df.sort_values(by="FOLIO", key=lambda s: s.map(_clave_folio)).reset_index(drop=True)
+
+        ruta = dir_salida / "dataset_folios.csv"
+        df.to_csv(ruta, index=False, encoding="utf-8-sig")
+        logging.info("Dataset de %s registros guardado en %s", len(df), ruta)
     if fallos:
         ruta = dir_salida / "fallos.csv"
         pd.DataFrame(fallos).to_csv(ruta, index=False, encoding="utf-8-sig")
@@ -563,7 +619,6 @@ def main() -> int:
         # headless=False es obligatorio para la resolucion manual del CAPTCHA
         browser = p.chromium.launch(headless=False)
         context = browser.new_context()
-        context.add_init_script(SCRIPT_CAPTURA_BLOBS)
         page = context.new_page()
 
         try:
